@@ -3,9 +3,11 @@ use crate::mdns::AdbServiceEndpoints;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -92,6 +94,98 @@ pub const DEFAULT_APPS: &[AppShortcut] = &[
         package: "tv.danmaku.bili",
     },
 ];
+
+// Display names for common phone packages. `DEFAULT_APPS` remains the small
+// fallback shortcut list; this table only provides friendlier labels/titles
+// for apps discovered from the phone's foreground activity.
+const KNOWN_APP_NAMES: &[(&str, &str)] = &[
+    ("com.android.chrome", "Chrome"),
+    ("com.microsoft.emmx", "Microsoft Edge"),
+    ("org.mozilla.firefox", "Firefox"),
+    ("com.android.browser", "浏览器"),
+    ("com.tencent.mobileqq", "QQ"),
+    ("com.tencent.tim", "TIM"),
+    ("com.xingin.xhs", "小红书"),
+    ("cn.wps.moffice_eng", "WPS Office"),
+    ("com.tencent.weread", "微信读书"),
+    ("com.netease.cloudmusic", "网易云音乐"),
+    ("com.tencent.qqlive", "腾讯视频"),
+    ("com.qiyi.video", "爱奇艺"),
+    ("com.youku.phone", "优酷"),
+    ("com.ss.android.article.news", "今日头条"),
+    ("com.smile.gifmaker", "快手"),
+    ("com.taobao.taobao", "淘宝"),
+    ("com.jingdong.app.mall", "京东"),
+    ("com.xunmeng.pinduoduo", "拼多多"),
+    ("com.sina.weibo", "微博"),
+    ("com.zhihu.android", "知乎"),
+    ("com.tencent.wework", "企业微信"),
+    ("com.alibaba.android.rimet", "钉钉"),
+    ("com.ss.android.lark", "飞书"),
+    ("com.baidu.BaiduMap", "百度地图"),
+    ("com.autonavi.minimap", "高德地图"),
+    ("com.sankuai.meituan", "美团"),
+    ("com.taobao.idlefish", "闲鱼"),
+    ("com.microsoft.office.word", "Word"),
+    ("com.microsoft.office.excel", "Excel"),
+    ("com.google.android.gm", "Gmail"),
+    ("com.android.calendar", "日历"),
+    ("com.android.deskclock", "时钟"),
+    ("com.android.contacts", "联系人"),
+    ("com.android.dialer", "电话"),
+    ("com.android.mms", "短信"),
+    ("com.android.soundrecorder", "录音机"),
+    ("com.miui.video", "小米视频"),
+    ("com.miui.player", "音乐"),
+    ("com.miui.weather2", "天气"),
+    ("com.xiaomi.market", "应用商店"),
+];
+
+fn known_package_name(package: &str) -> Option<&'static str> {
+    DEFAULT_APPS
+        .iter()
+        .find(|app| app.package == package)
+        .map(|app| app.name)
+        .or_else(|| {
+            KNOWN_APP_NAMES
+                .iter()
+                .find(|(pkg, _)| *pkg == package)
+                .map(|(_, name)| *name)
+        })
+}
+
+fn app_display_name(package: &str) -> String {
+    known_package_name(package)
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            package
+                .rsplit('.')
+                .next()
+                .filter(|part| !part.is_empty())
+                .unwrap_or(package)
+                .to_owned()
+        })
+}
+
+fn is_valid_package_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.contains('.')
+        && !value.starts_with('.')
+        && !value.ends_with('.')
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.')
+}
+
+fn is_ignored_foreground_package(package: &str) -> bool {
+    matches!(
+        package,
+        "com.android.systemui" | "com.miui.home" | "com.android.launcher3"
+    ) || package == "com.milink.service"
+        || package.starts_with("com.milink.service.")
+        || package == "com.xiaomi.mi_connect_service"
+        || package.starts_with("com.xiaomi.mi_connect_service.")
+}
 
 fn find_executable_in_path(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
@@ -459,44 +553,151 @@ pub fn detect_or_connect_adb(
     (AdbDeviceStatus::NoneFound, eps.pairing)
 }
 
-pub fn query_recent_apps(
-    tools: Option<&ScrcpyTools>,
-    peer_ip: Option<IpAddr>,
-) -> Vec<(&'static str, &'static str, &'static str)> {
-    let Some(tools) = tools else {
-        return Vec::new();
-    };
-    let installed_out = match query_adb_devices_only(&tools.adb) {
-        AdbDeviceStatus::Ready(serial) => Command::new(&tools.adb)
-            .args(["-s", &serial, "shell", "pm", "list", "packages"])
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned()),
-        _ => None,
-    };
+fn recent_history() -> &'static Mutex<HashMap<String, Vec<String>>> {
+    static HISTORY: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
+    HISTORY.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
-    if let Some(pkgs) = installed_out {
-        let mut matched = Vec::new();
-        for app in DEFAULT_APPS {
-            let needle = format!("package:{}", app.package);
-            if pkgs.lines().any(|l| l.trim() == needle) {
-                matched.push((app.id, app.name, app.package));
-            }
-            if matched.len() >= 4 {
-                break;
-            }
-        }
-        if !matched.is_empty() {
-            return matched;
+fn recent_key(peer_ip: Option<IpAddr>) -> String {
+    peer_ip
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "default".to_owned())
+}
+
+fn remember_recent_package(peer_ip: Option<IpAddr>, package: &str) {
+    if !is_valid_package_name(package) || is_ignored_foreground_package(package) {
+        return;
+    }
+    let mut history = match recent_history().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let list = history.entry(recent_key(peer_ip)).or_default();
+    list.retain(|entry| entry != package);
+    list.insert(0, package.to_owned());
+    list.truncate(8);
+}
+
+fn recent_packages(peer_ip: Option<IpAddr>) -> Vec<String> {
+    recent_history()
+        .lock()
+        .map(|guard| guard.get(&recent_key(peer_ip)).cloned().unwrap_or_default())
+        .unwrap_or_default()
+}
+
+fn ready_adb_serial(tools: &ScrcpyTools) -> Option<String> {
+    match query_adb_devices_only(&tools.adb) {
+        AdbDeviceStatus::Ready(serial) => Some(serial),
+        _ => None,
+    }
+}
+
+fn parse_component_package(line: &str) -> Option<String> {
+    for raw in line.split_whitespace() {
+        let token = raw.trim_matches(|ch: char| matches!(ch, '{' | '}' | ',' | ';'));
+        let Some((package, _)) = token.split_once('/') else {
+            continue;
+        };
+        let package = package.trim_matches(|ch: char| matches!(ch, '{' | '}' | ',' | ';'));
+        if is_valid_package_name(package) {
+            return Some(package.to_owned());
         }
     }
+    None
+}
 
-    let _ = peer_ip;
-    DEFAULT_APPS
-        .iter()
-        .take(4)
-        .map(|a| (a.id, a.name, a.package))
-        .collect()
+fn parse_foreground_package(output: &str) -> Option<String> {
+    let mut current = None;
+    let mut focused = None;
+    for line in output.lines() {
+        if current.is_none() && line.contains("mCurrentFocus=") {
+            current = Some(line);
+        }
+        if focused.is_none() && line.contains("mFocusedApp=") {
+            focused = Some(line);
+        }
+    }
+    if let Some(line) = current {
+        if let Some(package) = parse_component_package(line) {
+            return (!is_ignored_foreground_package(&package)).then_some(package);
+        }
+    }
+    let line = focused?;
+    let package = parse_component_package(line)?;
+    (!is_ignored_foreground_package(&package)).then_some(package)
+}
+
+fn query_foreground_package(adb: &Path, serial: &str) -> Option<String> {
+    let output = Command::new(adb)
+        .args(["-s", serial, "shell", "dumpsys", "window"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_foreground_package(&String::from_utf8_lossy(&output.stdout))
+}
+
+pub fn poll_foreground_app(
+    tools: Option<&ScrcpyTools>,
+    peer_ip: Option<IpAddr>,
+) -> Option<String> {
+    let tools = tools?;
+    let serial = ready_adb_serial(tools)?;
+    let package = query_foreground_package(&tools.adb, &serial)?;
+    if is_ignored_foreground_package(&package) {
+        return None;
+    }
+    remember_recent_package(peer_ip, &package);
+    Some(package)
+}
+
+fn query_installed_packages(adb: &Path, serial: &str) -> Option<Vec<String>> {
+    let output = Command::new(adb)
+        .args(["-s", serial, "shell", "pm", "list", "packages"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("package:").map(str::to_owned))
+            .collect(),
+    )
+}
+
+fn app_json(package: &str) -> Value {
+    let known = DEFAULT_APPS.iter().find(|app| app.package == package);
+    let (id, name) = match known {
+        Some(app) => (app.id.to_owned(), app.name.to_owned()),
+        None => (package.to_owned(), app_display_name(package)),
+    };
+    let mut obj = json!({
+        "id": id,
+        "name": name,
+        "packageName": package,
+    });
+    let icon_key = known.map(|app| app.id).unwrap_or(package);
+    if let Some(icon_url) = app_icon_data_url(icon_key) {
+        obj["iconUrl"] = json!(icon_url);
+    }
+    obj
+}
+
+fn fallback_recent_apps_json(peer_ip: Option<IpAddr>) -> Vec<Value> {
+    let mut packages = recent_packages(peer_ip);
+    for app in DEFAULT_APPS {
+        if packages.len() >= 4 {
+            break;
+        }
+        if !packages.iter().any(|package| package == app.package) {
+            packages.push(app.package.to_owned());
+        }
+    }
+    packages.truncate(4);
+    packages.iter().map(|package| app_json(package)).collect()
 }
 
 pub fn app_icon_data_url(id_or_pkg: &str) -> Option<String> {
@@ -511,20 +712,52 @@ pub fn app_icon_data_url(id_or_pkg: &str) -> Option<String> {
 }
 
 pub fn recent_apps_json(tools: Option<&ScrcpyTools>, peer_ip: Option<IpAddr>) -> Vec<Value> {
-    query_recent_apps(tools, peer_ip)
-        .into_iter()
-        .map(|(id, name, pkg)| {
-            let mut obj = json!({
-                "id": id,
-                "name": name,
-                "packageName": pkg,
-            });
-            if let Some(icon_url) = app_icon_data_url(id) {
-                obj["iconUrl"] = json!(icon_url);
+    let Some(tools) = tools else {
+        return fallback_recent_apps_json(peer_ip);
+    };
+    let Some(serial) = ready_adb_serial(tools) else {
+        return fallback_recent_apps_json(peer_ip);
+    };
+    if let Some(package) = query_foreground_package(&tools.adb, &serial) {
+        remember_recent_package(peer_ip, &package);
+    }
+    let mut packages = recent_packages(peer_ip);
+    if packages.len() < 4 {
+        if let Some(installed) = query_installed_packages(&tools.adb, &serial) {
+            for app in DEFAULT_APPS {
+                if packages.len() >= 4 {
+                    break;
+                }
+                if installed.iter().any(|package| package == app.package)
+                    && !packages.iter().any(|package| package == app.package)
+                {
+                    packages.push(app.package.to_owned());
+                }
             }
-            obj
-        })
-        .collect()
+        }
+    }
+    if packages.len() < 4 {
+        for app in DEFAULT_APPS {
+            if packages.len() >= 4 {
+                break;
+            }
+            if !packages.iter().any(|package| package == app.package) {
+                packages.push(app.package.to_owned());
+            }
+        }
+    }
+    packages.truncate(4);
+    packages.iter().map(|package| app_json(package)).collect()
+}
+
+pub fn resolve_app_package(app_id: &str) -> Option<String> {
+    if let Some(package) = find_app_package(app_id) {
+        Some(package.to_owned())
+    } else if is_valid_package_name(app_id) {
+        Some(app_id.to_owned())
+    } else {
+        None
+    }
 }
 
 pub fn find_app_package(app_id: &str) -> Option<&'static str> {
@@ -624,11 +857,7 @@ pub fn build_scrcpy_args(
     }
 
     if let Some(pkg) = start_package {
-        let app_title = DEFAULT_APPS
-            .iter()
-            .find(|a| a.package == pkg)
-            .map(|a| a.name)
-            .unwrap_or(pkg);
+        let app_title = app_display_name(pkg);
         args.push(format!("--window-title={app_title} - {device_name}"));
         args.push("--display-ime-policy=local".to_owned());
         if base_dpi > 0 {
@@ -927,6 +1156,38 @@ adb-501b74b8-pair\t_adb-tls-pairing._tcp\t192.168.1.2:37891\n";
         assert_eq!(find_app_package("app-gallery"), Some("com.miui.gallery"));
         assert_eq!(find_app_package("com.miui.notes"), Some("com.miui.notes"));
         assert_eq!(find_app_package("unknown"), None);
+        assert_eq!(
+            resolve_app_package("app-wechat").as_deref(),
+            Some("com.tencent.mm")
+        );
+        assert_eq!(
+            resolve_app_package("com.tencent.mm").as_deref(),
+            Some("com.tencent.mm")
+        );
+        assert_eq!(resolve_app_package("unknown"), None);
+    }
+
+    #[test]
+    fn parses_foreground_window_packages() {
+        let current = "mCurrentFocus=Window{123 u0 com.tencent.mm/com.tencent.mm.ui.LauncherUI}\n\
+mFocusedApp=ActivityRecord{456 u0 com.tencent.mm/.ui.LauncherUI t1}";
+        assert_eq!(
+            parse_foreground_package(current).as_deref(),
+            Some("com.tencent.mm")
+        );
+
+        let fallback = "mCurrentFocus=null\n\
+mFocusedApp=ActivityRecord{456 u0 com.android.chrome/.Main t2}";
+        assert_eq!(
+            parse_foreground_package(fallback).as_deref(),
+            Some("com.android.chrome")
+        );
+
+        let home = "mCurrentFocus=Window{1 u0 com.miui.home/com.miui.home.launcher.Launcher}";
+        assert_eq!(parse_foreground_package(home), None);
+        let system_ui = "mCurrentFocus=Window{1 u0 com.android.systemui/com.android.systemui.ScreenDecorations}";
+        assert_eq!(parse_foreground_package(system_ui), None);
+        assert_eq!(app_display_name("com.tencent.mobileqq"), "QQ");
     }
 
     #[test]

@@ -34,7 +34,7 @@
 | **局域网设备发现** | mDNS 多播 + 单播回退 | 自动过滤虚拟隧道网卡，拆分三条 `QDCOUNT=1` PTR 查询并支持历史端点与 IP 定向探测 |
 | **小米互传** | Lyra ECDH/ECDSA + KCP + AES-GCM | 兼容 `miLyraShareTransfer`，支持电脑与手机双向收发文件（默认保存至 `~/Downloads/HyperConnect`） |
 | **跨设备剪贴板** | `universalClipboard` + `arboard`（Wayland data-control / X11 回退）`/ x11rb` | 支持文本、RGBA 图片及文件管理器复制文件互通；Wayland 会话优先走原生 data-control，无需 XWayland 剪贴板桥 |
-| **妙享桌面与最近应用** | 内置 `adb` + `scrcpy` | 支持整屏镜像与单应用独立虚拟屏窗口（带透明背景 HyperOS 应用图标与顶部状态栏） |
+| **妙享桌面与最近应用** | 内置 `adb` + `scrcpy` | 支持整屏镜像与单应用独立虚拟屏窗口；自动跟踪手机当前应用并维护最近应用列表，当前应用优先显示，点击即可在电脑独立窗口打开（手机→PC 应用接力，功能等效） |
 | **无线画质/流畅切换** | 应用内开关 + 守护进程持久化 | 支持「无线高清」（`2400px / 6M / H.265`）与「无线流畅」（`1600px / 3M / H.265`）一键切换；USB 有线自动满画质 |
 | **应用内配对弹窗** | 同主题模态框 + 加载过渡 | 无需 `zenity` 等外部依赖，支持无线 ADB 配对码配对、局域网扫描、指定 IP 探测与失败重连检测 |
 
@@ -364,7 +364,7 @@ Linux 端未搭载 Windows 闭源免 ADB 私有投屏驱动，妙享桌面与应
 
 ## 兼容性与已知限制
 
-- **已支持功能**：Electron 主界面、小米账号登录、小米互传双向收发、跨设备剪贴板、基于 `scrcpy` 的妙享桌面与最近应用独立窗口（含高清/流畅切换）、应用内无线 ADB 配对面板、AI 对话与 SKILLs / MCP 客户端、系统托盘与桌面通知。
+- **已支持功能**：Electron 主界面、小米账号登录、小米互传双向收发、跨设备剪贴板、基于 `scrcpy` 的妙享桌面与最近应用独立窗口（含高清/流畅切换）、手机当前/最近应用跟随与一键电脑打开（功能等效于手机→PC 应用接力）、应用内无线 ADB 配对面板、AI 对话与 SKILLs / MCP 客户端、系统托盘与桌面通知。
 - **不包含的 Windows 专有闭源模块**：
   - 小米私有免 ADB 无线投屏/热点共享驱动（`MiScreenShare.exe`、`micont_service.exe`、`MiDropShellExt.dll`、`QcBtWrapper.dll`）；
   - Windows 本地文件语义检索服务（`aisearch.exe`、`AISearchSDK.dll`）；
@@ -373,6 +373,7 @@ Linux 端未搭载 Windows 闭源免 ADB 私有投屏驱动，妙享桌面与应
   - **「扫码添加」相机扫描二维码**：官方相机扫码依赖云端互联专属鉴权，Linux 端请直接点击「扫码添加」使用应用内配对/IP 探测弹窗替代。
   - **跨设备通知与高阶流转（`assistantA2a` / `notif.forward`）**：已完成 `continuity.setMitalkId` 本地桥接与 `assistantA2a` 服务注册；面向高阶跨端 AI 任务流转的动态 topic 协商仍在完善中。
   - **小米互传设备名称与图标**：手机分享页显示设备名 **「我的 Linux」**，该名称由 Lyra `TrustedDeviceInfoFrame` 的 `market_name` 字段提供。由于手机端没有 Linux 设备图标，图标仍跟随 macOS 兼容设备类型（Apple 笔记本图标）。若将设备类型改为 PC（4），图标会变为通用电脑，但手机分享页会显示「小米笔记本」而不是 Linux 名称；因此当前实现优先保留 Linux 名称。
+  - **融合设备中心与官方应用接力**：Linux 端尚未实现 MiLink Softbus / DeviceManager / Handoff，因此手机的「融合设备中心」暂不显示本机，也不支持从该入口触发官方应用接力。当前 Linux 端通过「最近应用」提供手机→PC 的功能等效方案：保持无线 ADB 连接后，打开手机 App 会在电脑端最近应用列表中出现，点击即可在电脑独立窗口打开；该方式通过 `scrcpy --new-display` 启动应用，不等同于官方应用接力对 WPS/浏览器的状态延续，如需保持手机当前画面直接使用「妙享桌面」整屏镜像。
 
 ---
 
